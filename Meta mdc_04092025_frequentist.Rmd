@@ -1,0 +1,4142 @@
+---
+title: "Meta MDC - frequentist"
+author: "Honoria"
+date: "04 - 09 - 2025"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  message = FALSE,
+  warning = FALSE,
+  include = TRUE
+)
+```
+
+```{r}
+library(readxl)
+library(openxlsx)
+library(janitor)
+library(dplyr)
+library(stringr)
+library(tidyr)
+library(tidyverse)
+library(meta)
+
+library(gtsummary)
+
+library(metafor)
+
+library(coda) # Per la gestione dei campioni posteriori
+library(runjags) # Per l'implementazione del modello JAGS
+
+library(ggplot2)
+
+library(broom)
+library(knitr)
+library(kableExtra)
+
+library(writexl)
+```
+
+```{r}
+# 1) cleaning of the data-------------------------------------------------------
+db <- readxl::read_xlsx(here::here("data-raw", "db_all- 02092025.xlsx")) %>% 
+    # First-step data cleaning: standardize variable names
+  clean_names() %>% 
+  remove_empty() %>% 
+
+# Convert main outcome variables to numeric  
+ mutate(across(
+    c(
+      total_number_of_participants, 
+      number_of_severe_acute_adverse_events, 
+      number_of_non_severe_acute_adverse_events, 
+      number_of_delayed_adverse_events
+    ),
+    as.numeric
+  )) %>%
+  
+# Drop variables not required for the analyses
+  dplyr::select(-country_group:optison_tm_ge_healthcare,
+                -in_covidence, -in_treatment) %>% 
+  
+# Reclassify study country into broader geographical groups
+  mutate(country_group = case_when(
+    country_in_which_the_study_conducted %in% c("United States", "USA", "Canada") ~ "USA",
+    country_in_which_the_study_conducted == "China" | country_in_which_the_study_conducted == "China and Korea"~ "China",
+        country_in_which_the_study_conducted == "Multiple Countires across Europe" | country_in_which_the_study_conducted == "Germany, Italy, Switzerland"~ "Europe",
+    country_in_which_the_study_conducted %in% c( "Austria", "France", "Germany", 
+                                                "Italy",  "Sweden",  "UK", "Croatia",
+                                                "Greece", "Hungary",
+                                                "Grece", "Poland", "The Netherlands",
+                                                "United Kingdom and France",
+                                                "Slovenia", "Spain") ~ "Europe",
+    country_in_which_the_study_conducted == "United Kingdom" ~ "United Kingdom",
+    TRUE ~ "Other countries")) %>% 
+  
+# Handle missing values and define factor variables
+   mutate(
+    confounding_factors = replace_na(as.character(confounding_factors), "No"),
+    confounding_factors = as.factor(confounding_factors),
+    country_group = as.factor(country_group)
+  ) %>%
+
+# Harmonize contrast agent names 
+  mutate(name_mdc = case_when(
+    name_mdc == "Lumason" ~ "SonoVue",
+    name_mdc == "Optison or Lumason" ~ "Optison or SonoVue", 
+    name_mdc == "Luminity" ~ "Definity", 
+    name_mdc == "SonoVue or Luminity" ~ "SonoVue or Definity", 
+    TRUE ~ name_mdc
+  )) %>%
+  
+# Create a composite study identifier (author, population, contrast agent)
+    mutate(author_year_new = paste(
+    replace_na(author_year, ""),
+    replace_na(type_of_patients_grouped, ""),
+    replace_na(name_mdc, ""),
+    sep = " - "
+  )) %>% 
+  
+# Convert all relevant quantitative variables to numeric
+mutate(across(c(total_number_of_participants, number_of_severe_acute_adverse_events,
+                  number_of_non_severe_acute_adverse_events, number_of_delayed_adverse_events,
+                age_mean:age_median, children_n, cardiovascular_disease_yes_n,
+                ce_echocardiographt_n, abdominal_ceus_n, number_of_examinations),
+                ~ as.numeric(.))) %>%
+  
+# Convert main categorical variables to factors
+mutate(across(c(author_year:study_design_2, population,
+                route_of_administration, concomitant_cardiovascular_disease,
+                confounding_factors, country_group),
+              ~ as.factor(.))) %>%
+  
+# Standardize remaining character variables to lowercase
+      dplyr::mutate(across(where(is.character), ~ tolower(.))) %>% 
+  
+
+# Group original study designs into broader categories
+mutate(
+    study_design_grouped = case_when(
+      grepl("retrospective|letter", original_study_design, ignore.case = TRUE) ~ "Observational Retrospective",
+      grepl("cohort|prospective", original_study_design, ignore.case = TRUE) ~ "Observational Prospective",
+      grepl("randomized|phase ?ii/iii|phase iii", original_study_design, ignore.case = TRUE) ~ "Experimental Studies",
+      TRUE ~ original_study_design
+    )
+  ) %>% 
+  
+# Set SonoVue as reference level for contrast agent
+  mutate(name_mdc = factor(name_mdc,
+                           levels = c("SonoVue", "Definity", "Optison", "Optison or Definity", "Optison or SonoVue", "SonoVue or Luminity", "Sonazoid"))) %>% 
+  
+ # Create a descriptive age variable (mean ± SD or median)
+    mutate(
+    age_mean_sd = case_when(
+      !is.na(age_mean) & !is.na(age_sd) ~ paste0(age_mean, "±", age_sd),
+      !is.na(age_mean) & is.na(age_sd) ~ as.character(age_mean),
+      is.na(age_mean) & !is.na(age_median) ~ paste0(age_median, "*"),
+      TRUE ~ NA_character_
+    )
+  ) %>% 
+  
+  # Drop unused factor levels after recoding
+  droplevels() %>% 
+  
+  # Ensure outcome variables are numeric
+   dplyr::mutate(
+    across(c(number_of_non_severe_acute_adverse_events,
+             number_of_severe_acute_adverse_events,
+             number_of_delayed_adverse_events),
+           ~ as.numeric(.)))
+```
+
+```{r}
+# 2) Check of the descriptive information
+db_descr <- db %>% 
+  
+  # Create descriptive variables for study period and sex distribution
+   mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  
+ # Select variables for descriptive table
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  
+ # Order studies chronologically
+  arrange(author_year) %>% 
+  
+# Rename variables for presentation in descriptive tables
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# Optional export of the descriptive table
+# openxlsx::write.xlsx(db_descr, file = here::here("data-raw/db_descr.xlsx"),
+# overwrite = TRUE)
+```
+
+
+```{r}
+# 3)  Creation Table 3-----------------------------------------------------------
+db_descr <- db %>%
+    # Select variables for overall descriptive summary
+dplyr::select(
+  type_of_patients,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+  population,
+  cardiovascular_disease_yes_n,
+  route_of_administration,
+    total_number_of_participants,
+    number_of_examinations,
+    number_of_severe_acute_adverse_events,
+  number_of_non_severe_acute_adverse_events,
+  number_of_delayed_adverse_events,
+    confounding_factors
+  )
+
+# Generate Table 3 of study and patient characteristics
+db_descr %>%   tbl_summary() 
+```
+
+# PICO 1
+
+The focus of PICO 1 is on assessing the safety of microbubble contrast agents in both adults and children undergoing contrast-enhanced ultrasound (CEUS). 
+
+## PICO 1 - Question 1. What is the incidence of acute adverse reactions of different grades in adults and children undergoing CEUS?
+
+### Question 1a Severe adverse reactions - Adults
+
+```{r}
+# 4) Preparation Severe adverse reactions - Adults------------------------------
+pico1_severe <- db %>% 
+    dplyr::filter(!is.na(total_number_of_participants)) %>% 
+  dplyr::filter(!is.na(number_of_severe_acute_adverse_events)) %>% 
+  remove_empty() %>% 
+    mutate(
+    cond = number_of_severe_acute_adverse_events >= total_number_of_participants
+  ) %>% 
+  
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)") %>% 
+  droplevels() %>% 
+  
+   dplyr::select(author_year,
+                 author_year_new,
+                country_in_which_the_study_conducted,
+                name_mdc,
+                multicenter,
+                study_design_grouped,
+                country_group,
+                start_date, 
+                end_date,
+                population,
+                age_mean_sd,
+                total_number_of_participants:route_of_administration,
+                ce_echocardiographt_n:number_of_examinations,
+                number_of_severe_acute_adverse_events:confounding_factors) %>% 
+  dplyr::select(-cardiovascular_disease_yes_n,
+                -ce_echocardiographt_n,
+                -abdominal_ceus_n,
+                -age_mean,
+                -age_sd,
+                -age_median,
+                -treatment_severe_acute:-confounding_factors_description) %>% 
+  dplyr::select(-children_n,
+                -route_of_administration)
+```
+
+```{r}
+dat_adults_severe <- pico1_severe %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,                  
+    ni = total_number_of_participants           
+  ) %>% 
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers") %>%
+  droplevels() %>% 
+   dplyr::arrange(desc(xi))
+
+pico1_severe_print <- dat_adults_severe %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  ) 
+  
+# # Optional export of the descriptive table
+# openxlsx::write.xlsx(pico1_severe_print, file = here::here("data/pico1_adults_severe.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+acute_severe_ae <- dat_adults_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_severe %>% 
+    # Aggregate counts and compute crude risks (per participant and per examination)
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+
+```{r}
+# Binomial-logit GLMM meta-analysis of proportions (random-effects on logit scale)
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+
+# Forest plot with back-transformation to proportions and custom annotations (tau^2, I^2, overall test)
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+         alim   = c(-2, 4),      
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5), #era 4.5
+       ilab = cbind(dat_adults_severe$xi, dat_adults_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5), #posizione colonna study e proportion CI
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       # mlab = "",
+       # header = c("N events", "Total patients"),
+       digits = 5,
+       shade=TRUE)
+
+# Add top separator line for layout
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+# Add top separator line for layout
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+# Add heterogeneity and overall-effect annotations below the plot
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+          cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+
+   "Z = ", .(round(meta_glmm$zval, 2)),
+   " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+# Funnel plot for small-study effects / publication bias exploration
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### Metaregression adults - severe
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_adults_severe$xi,  
+  ni = dat_adults_severe$ni,  
+  data = dat_adults_severe
+)
+
+# Random-effects meta-regression (REML) to explore whether study-level covariates
+# (study design and presence of confounders) explain heterogeneity in severe AE proportions
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~  + study_design_grouped + confounding_factors,
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+# Tidy meta-regression output, keep only moderators (drop intercept),
+# then format estimates, p-values, and 95% CIs for reporting
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+    # Round numeric outputs and create a compact CI string
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)), 
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  
+    # Drop columns not needed for the final table
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+    # Parse the model term into "Variable" (moderator name) and "Level" (factor level)
+  # so the table is easier to read than raw dummy-coded term labels
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  
+    # Rename columns into publication-friendly labels and order them
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+    # Cosmetic: replace underscores in the variable label
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+  
+kable(meta_reg_results)
+```
+
+### Question 1a Severe adverse reactions - Children intravenous
+
+```{r}
+pico1_children_severe <- db %>%
+  filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  droplevels() %>% 
+  # tolgo gli endocavitari
+  dplyr::filter(pico != "endocavitari") %>% 
+  droplevels() %>% 
+  
+   dplyr::select(author_year,
+                 author_year_new,
+                country_in_which_the_study_conducted,
+                name_mdc,
+                multicenter,
+                study_design_grouped,
+                country_group,
+                start_date, 
+                end_date,
+                population,
+                age_mean_sd,
+                total_number_of_participants:route_of_administration,
+                ce_echocardiographt_n:number_of_examinations,
+                number_of_severe_acute_adverse_events:confounding_factors) %>% 
+  dplyr::select(-cardiovascular_disease_yes_n,
+                -ce_echocardiographt_n,
+                -abdominal_ceus_n,
+                -age_mean,
+                -age_sd,
+                -age_median,
+                -treatment_severe_acute:-confounding_factors_description) %>% 
+  dplyr::select(
+                -route_of_administration,
+                -adults_n,
+                -children_n) %>% 
+  dplyr::filter( name_mdc != "Optison or Definity")
+
+pico1_children_severe_print <- pico1_children_severe %>% 
+  mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+  
+
+# openxlsx::write.xlsx(pico1_children_severe_print, file = here::here("data/pico1_children_severe.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_children_severe <- pico1_children_severe %>% 
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+   dplyr::arrange(desc(xi))
+```
+
+
+```{r}
+acute_severe_ae_child_iv <- dat_children_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+        alim   = c(-2, 4),    
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_severe$xi, dat_children_severe$ni),
+         ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       # mlab = "",
+       # header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+       shade = TRUE)
+
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+
+par(xpd=FALSE, font=1)
+```
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### Metaregression children  - severe
+
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_children_severe$xi,  
+  ni = dat_children_severe$ni,  
+  data = dat_children_severe
+)
+
+
+
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~  study_design_grouped + confounding_factors,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>%
+  dplyr::filter(term != "intercept") %>%
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>%
+
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>%
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>%
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+
+kable(meta_reg_results)
+```
+
+### Question 1a Severe adverse reactions - Children - intracavitary
+
+```{r}
+severe_children_endocavitari <- db %>% 
+  filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  droplevels() %>% 
+  dplyr::filter(pico == "endocavitary") 
+
+severe_children_endocavitari_print <- severe_children_endocavitari %>% 
+mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+  
+# openxlsx::write.xlsx(severe_children_endocavitari_print, file = here::here("data/severe_children_endocavitari.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+  # Define event count (xi) and denominator (ni) for proportion-based analyses
+dat_children_severe_endocavitari <- severe_children_endocavitari %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+   dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_severe_ae_child_endo <- dat_children_severe_endocavitari 
+```
+
+```{r}
+tot <- dat_children_severe_endocavitari %>% 
+    # Aggregate study-level data to obtain crude overall risks
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+# Two-part analysis for zero-event data
+# Part 1: estimate the probability that at least one severe event occurs across studies
+n_studi <- nrow(dat_children_severe_endocavitari)
+
+n_eventi <- sum(dat_children_severe_endocavitari$xi > 0)
+
+# Jeffreys-type correction to avoid zero probability estimates
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1)
+
+print(prob_evento)
+```
+
+
+```{r}
+# Part 2: Bayesian estimation of the event proportion under complete absence of events
+# Weakly informative Beta prior to avoid degenerate (zero) posterior estimates
+alpha_prior <- 0.1
+beta_prior <- 1
+
+# Posterior mean of the event proportion
+p_hat <- (0 + alpha_prior) / (sum(dat_children_severe_endocavitari$ni) + alpha_prior + beta_prior)
+
+# 95% Bayesian credible interval for the proportion
+p_lower <- qbeta(0.025, alpha_prior, sum(dat_children_severe_endocavitari$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(dat_children_severe_endocavitari$ni) + beta_prior)
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+# Express the estimate as events per 1,000 examinations for interpretability
+eventi_per_1000 <- p_hat * 1000
+```
+
+
+### Question 1b Non Severe adverse reactions - Adults
+
+```{r}
+non_severe_adults <- db %>% 
+      filter(!is.na(number_of_non_severe_acute_adverse_events)) %>% 
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)") %>% 
+  droplevels() 
+
+
+dat_adults_non_severe_print <-non_severe_adults %>% 
+  mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_adults_non_severe_print, file = here::here("data/pico1_adults_nonsevere.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_adults_non_severe <- non_severe_adults %>%
+
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,                  
+    ni = total_number_of_participants           
+  ) %>% 
+   dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_non_severe_adults <- dat_adults_non_severe %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_non_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_non_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_non_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression
+  slab = dat_adults_non_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+        alim   = c(-2, 4),    
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_non_severe$xi, dat_adults_non_severe$ni),
+       ilab.lab=c("N events", "Total patients"),       
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       digits = 5,
+       shade=TRUE)
+
+# horizontal line in the upper part
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+# Verticale line on the mean
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+par(xpd=NA)
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+
+### Metaregression adults  - Non severe
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_adults_non_severe$xi, 
+  ni = dat_adults_non_severe$ni, 
+  data = dat_adults_non_severe
+)
+
+meta_reg <- rma(
+  yi = yi,             
+  vi = vi,            
+  mods = ~ study_design_grouped + confounding_factors,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+  
+kable(meta_reg_results)
+```
+
+
+### Question 1b Non Severe adverse reactions - Children iv
+
+```{r}
+nonsevere_children <- db %>%
+      filter(!is.na(number_of_non_severe_acute_adverse_events)) %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,                  
+    ni = total_number_of_participants           
+  ) %>% 
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  droplevels() %>% 
+  # tolgo gli endocavitari
+  dplyr::filter(pico != "endocavitari") 
+
+
+nonsevere_children_print <- nonsevere_children %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(nonsevere_children_print, file = here::here("data/pico1_children_nonsevere.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_children_non_severe <- nonsevere_children %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,                  
+    ni = total_number_of_participants           
+  ) %>% 
+   dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_non_severe_childreniv <- dat_children_non_severe %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_non_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    non_severe_events_total    = sum(number_of_non_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = non_severe_events_total / participants_total,
+    risk_per_examination   = non_severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_non_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_non_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4), 
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_non_severe$xi, dat_children_non_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       digits = 5)
+
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### Metaregression children  - Non severe
+
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_children_non_severe$xi,  
+  ni = dat_children_non_severe$ni,  
+  data = dat_children_non_severe
+)
+
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~  study_design_grouped + confounding_factors,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+
+severe_children_endocavitari$name_mdc <- relevel(
+  factor(severe_children_endocavitari$name_mdc),
+  ref = "SonoVue"
+)
+  
+kable(meta_reg_results)
+```
+
+### Question 1a Non Severe adverse reactions - Children - endocavitari
+
+```{r}
+nonsever_children_endocavitary <- db %>% 
+   filter(!is.na(number_of_non_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  droplevels() %>% 
+  # tolgo gli endocavitari
+  dplyr::filter(pico == "endocavitary") 
+
+nonsever_children_endocavitary_print <- nonsever_children_endocavitary %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(nonsever_children_endocavitary_print, file = here::here("data/pico1_children_nonsevere_endocavitari.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_children_non_severe_endocavitari <- nonsever_children_endocavitary %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_non_severe_children_endo <- dat_children_non_severe_endocavitari %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_non_severe_endocavitari %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    non_severe_events_total    = sum(number_of_non_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = non_severe_events_total / participants_total,
+    risk_per_examination   = non_severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_non_severe_endocavitari,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_non_severe_endocavitari$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4), 
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_non_severe_endocavitari$xi, dat_children_non_severe_endocavitari$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       digits = 5,
+       shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+### Metaregression children endocavitary  - Non severe
+
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_children_non_severe_endocavitari$xi,  
+  ni = dat_children_non_severe_endocavitari$ni,  
+  data = dat_children_non_severe_endocavitari
+)
+
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~ study_design_grouped + confounding_factors,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+
+dat_children_non_severe_endocavitari$name_mdc <- relevel(
+  factor(dat_children_non_severe_endocavitari$name_mdc),
+  ref = "SonoVue"
+)
+  
+kable(meta_reg_results)
+```
+
+
+## PICO 1 - Question 2. What is the incidence of delayed adverse reactions in adults and children undergoing CEUS?
+
+### Question 2 Delayed adverse reactions - Adults
+
+```{r}
+delayed_adults <- db %>%
+      filter(!is.na(number_of_delayed_adverse_events)) %>%
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)")
+
+delayed_adults_print <- delayed_adults %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(delayed_adults_print, file = here::here("data/pico1_delayed adults.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_adults_delayed <- delayed_adults %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,                  
+    ni = total_number_of_participants           
+  ) %>% 
+  dplyr::arrange(desc(xi))
+```
+
+```{r}
+delayed_adults_ev <- dat_adults_delayed %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_delayed %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    delayed_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = delayed_events_total / participants_total,
+    risk_per_examination   = delayed_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_delayed,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_delayed$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4), 
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_delayed$xi, dat_adults_delayed$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       digits = 6,
+       shade = TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+par(xpd=NA)
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### Metaregression Adults  - Delayed
+
+```{r}
+# Calculate logit-transformed proportions and standard errors
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_adults_delayed$xi,  
+  ni = dat_adults_delayed$ni,  
+  data = dat_adults_delayed
+)
+
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~ study_design_grouped + confounding_factors ,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+  
+kable(meta_reg_results)
+```
+
+### Question 2 Delayed adverse reactions - Children - iv
+
+```{r}
+delayed_children_iv <- db %>%
+  filter(!is.na(number_of_delayed_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  dplyr::filter(route_of_administration == "IV") 
+  
+delayed_children_iv_print <- delayed_children_iv %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(delayed_children_iv_print, file = here::here("data/pico1_delayed_children-iv.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_children_delayed_iv <- delayed_children_iv %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,                  
+    ni = total_number_of_participants           
+  ) 
+```
+
+```{r}
+delayed_children_iv_ev <- dat_children_delayed_iv %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- delayed_children_iv %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    delayed_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE)
+  )
+
+tot
+```
+
+
+```{r}
+# 2 part analysis
+# first part
+# Numero totale di studi
+n_studi <- nrow(dat_children_delayed_iv)
+
+# Numero di studi con almeno un evento (tutti 0 nel tuo caso, quindi prob ≈ 0)
+n_eventi <- sum(dat_children_delayed_iv$xi > 0)
+
+# Probabilità stimata che almeno un evento accada
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1)  # Correzione di Jeffreys per evitare che la probabilità sia esattamente 0, il che potrebbe essere problematico in alcuni modelli.
+# +1 nel denominatore: Stabilizza il calcolo della probabilità.
+
+print(prob_evento)
+```
+```{r}
+# seconda parte
+alpha_prior <- 0.5
+beta_prior <- 0.5
+
+# Stima Bayesiana della proporzione di eventi
+p_hat <- (0 + alpha_prior) / (sum(dat_children_delayed_iv$ni) + alpha_prior + beta_prior)
+
+# Intervallo di credibilità 95%
+p_lower <- qbeta(0.025, alpha_prior, sum(dat_children_delayed_iv$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(dat_children_delayed_iv$ni) + beta_prior)
+
+# Stampa dei risultati
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+# Convertiamo in eventi per 1000 esami
+eventi_per_1000 <- p_hat * 1000
+```
+
+### Question 1a delayed adverse reactions - Children - endocavitari
+
+```{r}
+delayed_children_endocavitari<- db %>%
+  filter(!is.na(number_of_delayed_adverse_events)) %>% 
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+  droplevels() %>% 
+  # tolgo gli endocavitari
+  dplyr::filter(pico == "endocavitary") 
+
+delayed_children_endocavitari_print <- delayed_children_endocavitari %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(delayed_children_endocavitari_print, file = here::here("data/pico1_delayed_children_endocavitary.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+dat_children_delayed_endocavitari <- delayed_children_endocavitari %>%
+   mutate( xi = number_of_delayed_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+delayed_children_endo <- delayed_children_endocavitari %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_delayed_endocavitari %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    delayed_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = delayed_events_total / participants_total,
+    risk_per_examination   = delayed_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_delayed_endocavitari,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_delayed_endocavitari$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_delayed_endocavitari$xi, dat_children_delayed_endocavitari$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,,
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+par(xpd=NA)
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+## metaregressione
+
+```{r}
+# Calculate logit-transformed proportions and standard errors
+dat_children_delayed_endocavitari$name_mdc <- relevel(
+  factor(dat_children_delayed_endocavitari$name_mdc),
+  ref = "SonoVue"
+)
+
+df <- escalc(
+  measure = "PLO",   # Logit-transformed proportions
+  xi = dat_children_delayed_endocavitari$xi,  
+  ni = dat_children_delayed_endocavitari$ni,  
+  data = dat_children_delayed_endocavitari
+)
+
+meta_reg <- rma(
+  yi = yi,             # Effetti calcolati
+  vi = vi,             # Varianza
+  mods = ~ study_design_grouped + confounding_factors,  
+  data = df,
+  method = "REML"      # Random-effects model
+)
+
+meta_reg_results <- broom::tidy(meta_reg, conf.int = TRUE) %>% 
+  dplyr::filter(term != "intercept") %>% 
+
+   mutate(
+    across(where(is.numeric), ~ round(.x, 2)),  
+    IC = paste0("[", conf.low, ", ", conf.high, "]")  
+  ) %>%
+  dplyr::select(-type, -conf.low, -conf.high, -statistic)  %>% 
+  
+   mutate(
+    Variable = case_when(
+      str_starts(term, "name_mdc") ~ "name_mdc",
+      str_starts(term, "study_design_grouped") ~ "study_design_grouped",
+      str_starts(term, "confounding_factors") ~ "confounding_factors",
+      str_starts(term, "country_group") ~ "country_group",
+      TRUE ~ "Other"
+    ),
+    Level = str_remove(term, "^(name_mdc|study_design_grouped|confounding_factors|country_group)")
+  ) %>%
+  rename(
+    "Estimate" = estimate,
+    "Std. Error" = std.error,
+    "P-value" = p.value,
+    "95% CI" = IC
+  ) %>% 
+  dplyr::select("Variable", "Level", "Estimate", "Std. Error" , "P-value", "95% CI") %>% 
+  mutate(Variable = str_replace_all(Variable, "_", " "))
+  
+kable(meta_reg_results)
+```
+
+## PICO 1 - Question 3: Do acute and delayed adverse reactions differ among the various microbubble contrast agents?
+
+### Question 3a: Do acute and delayed adverse reactions differ among the various microbubble contrast agents?
+
+### Acute severe
+```{r}
+dat_sub_severe <- db%>%
+  dplyr::filter(name_mdc != "Optison or Definity") %>% 
+  droplevels() %>% 
+  filter(
+    !is.na(number_of_severe_acute_adverse_events),
+    !is.na(total_number_of_participants),
+    !is.na(name_mdc)
+  ) %>%
+  transmute(
+    study = author_year_new,
+    name_mdc,
+    xi    = as.integer(number_of_severe_acute_adverse_events),  # interi
+    ni    = as.integer(total_number_of_participants)
+  ) %>%
+  filter(
+    ni > 0,           # partecipanti > 0
+    xi >= 0,          # eventi ≥ 0
+    xi <= ni         # eventi ≤ partecipanti
+  )
+```
+
+#### SonoVue
+
+```{r}
+sonovue <-dat_sub_severe %>% 
+  filter(name_mdc == "SonoVue")
+```
+
+```{r}
+sonovue_asa <- sonovue %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- sonovue %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = sonovue,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = sonovue$study
+)
+
+summary(meta_glmm)
+```
+#### Definity
+
+```{r}
+definity <-dat_sub_severe %>% 
+  filter(name_mdc == "Definity")
+```
+
+```{r}
+definity_asa <- definity %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- definity %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = definity,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = definity$study
+)
+
+summary(meta_glmm)
+```
+
+#### Optison
+
+```{r}
+optison <-dat_sub_severe %>% 
+  filter(name_mdc == "Optison")
+```
+
+```{r}
+optison_asa <- optison %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- optison %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+
+```{r}
+# Two-part analysis for zero-event data
+# Part 1: estimate the probability that at least one severe event occurs across studies
+n_studi <- nrow(optison)
+
+n_eventi <- sum(optison$xi > 0)
+
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1)
+
+print(prob_evento)
+```
+
+
+```{r}
+# Part 2: Bayesian estimation of the event proportion under complete absence of events
+# Weakly informative Beta prior to avoid degenerate (zero) posterior estimates
+alpha_prior <- 0.1
+beta_prior <- 1
+
+p_hat <- (0 + alpha_prior) / (sum(optison$ni) + alpha_prior + beta_prior)
+
+p_lower <- qbeta(0.025, alpha_prior, sum(optison$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(optison$ni) + beta_prior)
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+eventi_per_1000 <- p_hat * 1000
+```
+
+
+### Acute Non-severe
+```{r}
+dat_sub_nonsevere <- db %>%
+  dplyr::filter(name_mdc != "Optison or Definity") %>% 
+  droplevels() %>% 
+  filter(
+    !is.na(number_of_non_severe_acute_adverse_events),
+    !is.na(total_number_of_participants),
+    !is.na(name_mdc)
+  ) %>%
+  transmute(
+    study = author_year_new,
+    name_mdc,
+    xi    = as.integer(number_of_non_severe_acute_adverse_events),  # interi
+    ni    = as.integer(total_number_of_participants)
+  ) %>%
+  filter(
+    ni > 0,           # participants > 0
+    xi >= 0,          # events ≥ 0
+    xi <= ni         # events ≤ participants
+  )
+```
+
+#### SonoVue
+
+```{r}
+sonovue_ns <-dat_sub_nonsevere %>% 
+  filter(name_mdc == "SonoVue")
+```
+
+```{r}
+sonovue_ansa <- sonovue_ns %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- sonovue_ns %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = sonovue_ns,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = sonovue_ns$study
+)
+
+summary(meta_glmm)
+```
+
+#### Definity
+```{r}
+definity_ns <-dat_sub_nonsevere %>% 
+  filter(name_mdc == "Definity")
+```
+
+```{r}
+definity_ansa <- definity_ns %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- definity_ns %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = definity_ns,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = definity_ns$study
+)
+
+summary(meta_glmm)
+```
+
+#### Optison
+
+```{r}
+optison_ns <-dat_sub_nonsevere %>% 
+  filter(name_mdc == "Optison")
+```
+
+```{r}
+optison_ansa <- optison_ns %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- optison_ns %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = optison_ns,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = optison_ns$study
+)
+
+summary(meta_glmm)
+```
+
+### Delayed
+```{r}
+dat_sub_delayed <- db %>%
+  dplyr::filter(name_mdc != "Optison or Definity") %>% 
+  droplevels() %>% 
+  filter(
+    !is.na(number_of_delayed_adverse_events),
+    !is.na(total_number_of_participants),
+    !is.na(name_mdc)
+  ) %>%
+  transmute(
+    study = author_year_new,
+    name_mdc,
+    xi    = as.integer(number_of_delayed_adverse_events),  # interi
+    ni    = as.integer(total_number_of_participants)
+  ) %>%
+  filter(
+    ni > 0,           # partecipanti > 0
+    xi >= 0,          # eventi ≥ 0
+    xi <= ni         # eventi ≤ partecipanti
+  )
+```
+
+#### SonoVue
+
+```{r}
+sonovue_d <-dat_sub_delayed %>% 
+  filter(name_mdc == "SonoVue")
+```
+
+```{r}
+sonovue_dae <- sonovue_d %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- sonovue_d %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = sonovue_d,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = sonovue_d$study
+)
+
+summary(meta_glmm)
+```
+
+#### Definity
+
+```{r}
+definity_d <-dat_sub_delayed %>% 
+  filter(name_mdc == "Definity")
+```
+
+```{r}
+definity_dae <- definity_d %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- definity_d %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = definity_ns,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = definity_ns$study
+)
+
+summary(meta_glmm)
+```
+#### Optison
+
+```{r}
+optison_d <-dat_sub_delayed %>% 
+  filter(name_mdc == "Optison")
+```
+
+```{r}
+optison_dae <- optison_d %>% 
+  clean_names() %>% 
+  filter(xi>0)
+```
+
+```{r}
+tot <- optison_d %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(ni), na.rm = TRUE),
+    severe_acute    = sum(xi>0, na.rm = TRUE)
+  )
+
+tot
+```
+
+```{r}
+# 2 part analysis
+n_studi <- nrow(optison_d)
+
+n_eventi <- sum(optison_d$xi > 0)
+
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1) 
+
+print(prob_evento)
+```
+
+
+```{r}
+alpha_prior <- 0.1
+beta_prior <- 1
+
+p_hat <- (0 + alpha_prior) / (sum(optison_d$ni) + alpha_prior + beta_prior)
+
+p_lower <- qbeta(0.025, alpha_prior, sum(optison_d$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(optison_d$ni) + beta_prior)
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+eventi_per_1000 <- p_hat * 1000
+```
+
+
+# PICO2
+
+## PICO 2 Question 5: Are patients with cardiovascular disease at increased risk of adverse events compared to the general population after microbubble contrast agent administration?
+### q5a Severe events cardiologic - Adults
+
+```{r}
+cardio_adults_severe<- db %>%
+ filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Adults"|population ==  "Adults (healthy volunteers)") %>% 
+    dplyr::filter(pico == "cardiologic") 
+
+
+cardio_adults_severe_print <- cardio_adults_severe %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(cardio_adults_severe_print, file = here::here("data/pico2_severe_adults_cardio.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+dat_adults_cardio_severe <- cardio_adults_severe %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_severe_ae <- dat_adults_cardio_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_cardio_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_cardio_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_cardio_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_cardio_severe$xi, dat_adults_cardio_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+       ilab.xpos = c(-10.5, -8.5),
+       ilab.pos = 2,
+       textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+### q5a Severe events cardiologic - Children
+
+
+```{r}
+cardio_children_severe<- db %>%
+
+      filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "cardiologic") %>% 
+  droplevels()
+
+cardio_children_severe_print <- cardio_children_severe %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(cardio_children_severe_print, file = here::here("data/pico2_severe_children_cardio.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+dat_children_cardio_severe <- cardio_children_severe %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  )%>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_severe_ae <- cardio_children_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_cardio_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+n_studi <- nrow(dat_children_cardio_severe)
+
+n_eventi <- sum(dat_children_cardio_severe$xi > 0)
+
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1) 
+
+print(prob_evento)
+```
+
+
+```{r}
+alpha_prior <- 0.1
+beta_prior <- 1
+
+p_hat <- (0 + alpha_prior) / (sum(dat_children_cardio_severe$ni) + alpha_prior + beta_prior)
+
+p_lower <- qbeta(0.025, alpha_prior, sum(dat_children_cardio_severe$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(dat_children_cardio_severe$ni) + beta_prior)
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+eventi_per_1000 <- p_hat * 1000
+```
+
+### q5a Severe events Non cardiologic - Adults
+
+```{r}
+adults_nn_cardio_severe <- db %>%
+      filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Adults"|population ==  "Adults (healthy volunteers)") %>% 
+    dplyr::filter(pico == "non cardiologic") %>% 
+  droplevels()
+
+
+non_cardio_adults_severe_print <- adults_nn_cardio_severe %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(non_cardio_adults_severe_print, file = here::here("data/pico2_adults_severe_non_cardio.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+dat_adults_non_cardio_severe <- adults_nn_cardio_severe %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_severe_ae <- dat_adults_non_cardio_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_non_cardio_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_non_cardio_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_non_cardio_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_non_cardio_severe$xi, dat_adults_non_cardio_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### q5a Severe events Non cardiologic - Children
+
+```{r}
+non_cardio_children_severe<- db %>%
+
+      filter(!is.na(number_of_severe_acute_adverse_events)) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "non cardiologic") %>% 
+  droplevels()
+  
+non_cardio_children_severe_print <- non_cardio_children_severe %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Severe Adverse Events"  = number_of_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(non_cardio_children_severe_print, file = here::here("data/pico2_children_non_cardio_severe.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+dat_children_non_cardio_severe <- non_cardio_children_severe %>%
+  mutate(
+    xi = number_of_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+acute_severe_ae <- dat_adults_non_cardio_severe %>% 
+  clean_names() %>% 
+  filter(number_of_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_non_cardio_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_non_cardio_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_non_cardio_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_non_cardio_severe$xi, dat_children_non_cardio_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+par(xpd=NA)
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 1)
+
+text(sav$xlim[1], -2, pos=, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+text(sav$xlim[1], -4, pos=3,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+
+### q5b non severe cardiologic Children
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_children_cardio_non_severe <- db %>%
+      filter(!is.na(number_of_non_severe_acute_adverse_events)) %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "cardiologico") %>% 
+  droplevels()
+```
+
+```{r}
+children_cardio_non_severe <-dat_children_cardio_non_severe %>% 
+  mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(children_cardio_non_severe, file = here::here("data/pico2_children_nonsevere_cardio.xlsx"), overwrite = TRUE)
+```
+
+```{r}
+acute_severe_ae <- dat_children_cardio_non_severe %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_cardio_non_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+### q5a Non Severe events Non cardiologic Adults
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_adults_non_cardio_non_severe <- db %>%
+      filter(!is.na(number_of_non_severe_acute_adverse_events)) %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)") %>% 
+    dplyr::filter(pico == "non cardiologic") %>% 
+  droplevels() %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+dat_adults_non_cardio_non_severe_print <-dat_adults_non_cardio_non_severe %>% 
+  mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_adults_non_cardio_non_severe_print, file = here::here("data/pico2_adults_nonsevere_non_cardio.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+acute_severe_ae <- dat_adults_non_cardio_non_severe %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_non_cardio_non_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_non_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_non_cardio_non_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_non_cardio_non_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_non_cardio_non_severe$xi, dat_adults_non_cardio_non_severe$ni),
+      ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### q5b non severe Non cardiologic Children
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_children_non_cardio_non_severe <- db %>%
+      filter(!is.na(number_of_non_severe_acute_adverse_events)) %>%
+  mutate(
+    xi = number_of_non_severe_acute_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "non cardiologic") %>% 
+  droplevels() %>% 
+    dplyr::arrange(desc(xi))
+
+```
+
+```{r}
+dat_children_non_cardio_non_severe_print <-dat_children_non_cardio_non_severe %>% 
+  mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_non_severe_acute_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Non Severe Adverse Events"  = number_of_non_severe_acute_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_children_non_cardio_non_severe_print, file = here::here("data/pico2_children_nonsevere_non_cardio.xlsx"), overwrite = TRUE)
+```
+
+
+```{r}
+acute_severe_ae <- dat_children_non_cardio_non_severe %>% 
+  clean_names() %>% 
+  filter(number_of_non_severe_acute_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_non_cardio_non_severe %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_non_severe_acute_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_children_non_cardio_non_severe,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_children_non_cardio_non_severe$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_children_non_cardio_non_severe$xi, dat_children_non_cardio_non_severe$ni),
+       ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 5,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### q5a Delayed cardiologic Adults
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_adults_cardio_delayed <- db %>%
+      filter(!is.na(number_of_delayed_adverse_events)) %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)") %>% 
+    dplyr::filter(pico == "cardiologic") %>% 
+  droplevels() %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+dat_adults_cardio_delayed_print <- dat_adults_cardio_delayed %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_adults_cardio_delayed_print, file = here::here("data/pico2_delayed_adults_cardio.xlsx"), overwrite = TRUE)
+
+```
+
+```{r}
+acute_severe_ae <- dat_adults_cardio_delayed %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_cardio_delayed %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_cardio_delayed,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_cardio_delayed$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_cardio_delayed$xi, dat_adults_cardio_delayed$ni),
+      ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 9,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### q5b Delayed cardiologic Children
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_children_cardio_delayed<- db %>%
+      filter(!is.na(number_of_delayed_adverse_events)) %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "cardiologic") %>% 
+  droplevels() %>% 
+    dplyr::arrange(desc(xi))
+```
+
+
+```{r}
+dat_children_cardio_delayed_print <- dat_children_cardio_delayed %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_children_cardio_delayed_print, file = here::here("data/pico2_delayed_children.xlsx"), overwrite = TRUE)
+
+```
+
+
+```{r}
+acute_severe_ae <- dat_children_cardio_delayed %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_cardio_delayed %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+# 2 part analysis
+n_studi <- nrow(dat_children_cardio_delayed)
+n_eventi <- sum(dat_children_cardio_delayed$xi > 0)
+
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1) 
+print(prob_evento)
+```
+
+
+```{r}
+alpha_prior <- 0.1
+beta_prior <- 1
+
+p_hat <- (0 + alpha_prior) / (sum(dat_children_cardio_delayed$ni) + alpha_prior + beta_prior)
+
+p_lower <- qbeta(0.025, alpha_prior, sum(dat_children_cardio_delayed$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(dat_children_cardio_delayed$ni) + beta_prior)
+
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+eventi_per_1000 <- p_hat * 1000
+```
+
+
+### q5a Delayed Non cardiologic Adults
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_adults_non_cardio_delayed <- db %>%
+      filter(!is.na(number_of_delayed_adverse_events)) %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Adults"|population == "Adults (healthy volunteers)") %>% 
+    dplyr::filter(pico == "non cardiologic") %>% 
+    droplevels() %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+dat_adults_non_cardio_delayed_print <- dat_adults_non_cardio_delayed %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_adults_non_cardio_delayed_print, file = here::here("data/pico2_delayed_adults_non_cardio.xlsx"), overwrite = TRUE)
+
+```
+
+
+```{r}
+acute_severe_ae <- dat_adults_non_cardio_delayed %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_adults_non_cardio_delayed %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+meta_glmm <- rma.glmm(
+  xi = xi,
+  ni = ni,
+  data = dat_adults_non_cardio_delayed,
+  measure = "PLO",         # Logit-transformed proportion
+  model = "UM.RS",         # Random intercept logistic regression 
+  slab = dat_adults_non_cardio_delayed$author_year_new
+)
+
+summary(meta_glmm)
+```
+
+
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=14, fig.height=10}
+k <- length(meta_glmm$yi)
+
+sav <- forest(meta_glmm,
+       transf = transf.ilogit,
+       alim   = c(-2, 4),
+       at = transf.ilogit(c(-12, -9, -6, -3, 0)),
+
+       xlim = c(-16, 4.5),
+       ilab = cbind(dat_adults_non_cardio_delayed$xi, dat_adults_non_cardio_delayed$ni),
+       ilab.lab=c("N events", "Total patients"),
+              ilab.xpos = c(-10.5, -8.5),
+              ilab.pos = 2,
+              textpos = c(-16, -5),
+       cex = 0.75,
+       efac = 1.5,
+       refline = NA,
+       pch = 15,
+       col = "blue",
+       mlab = "",
+       header = c("Study", "Proportion [95% CI]"),
+       digits = 7,
+              shade=TRUE)
+
+segments(-12,
+         k+1,
+         4,
+         k+1,
+         lwd=0.1)
+
+
+
+segments(transf.ilogit(meta_glmm$b),
+         -1.5, transf.ilogit(meta_glmm$b),
+         k+1,
+         lwd=0.8,
+         col="blue",
+         lty=2)
+
+
+par(xpd=NA)
+
+
+text(0, k+2, "Proportion (logit back-transformed)",
+     cex = sav$cex, font = 2, pos = 2)
+
+text(sav$xlim[1], -2, pos=4, cex=sav$cex,
+     bquote(paste("Random-Effects Model: ",
+                  tau^2, " = ", .(round(meta_glmm$tau2,2)), "; ",
+                  I^2, " = ", .(round(meta_glmm$I2,1)), "%")))
+
+
+
+text(sav$xlim[1], -4, pos=4,
+     cex = sav$cex, font = 1,
+     bquote(paste("Test for overall effect: ",
+                  
+                  "Z = ", .(round(meta_glmm$zval, 2)),
+                  " (", .(format.pval(meta_glmm$pval, digits = 2, eps = .001)), ")")))
+
+
+par(xpd=FALSE, font=1)
+
+sav
+```
+
+```{r}
+funnel(meta_glmm,
+       level=c(90, 95, 99),
+       legend=TRUE)
+```
+
+### q5b Delayed Non cardiologic Children
+
+```{r, echo=FALSE, results='hide', message=FALSE, warning=FALSE, fig.width=12, fig.height=8}
+dat_children_non_cardio_delayed<- db %>%
+      filter(!is.na(number_of_delayed_adverse_events)) %>%
+  mutate(
+    xi = number_of_delayed_adverse_events,
+    ni = total_number_of_participants           
+  ) %>%
+  dplyr::filter(population == "Children"|population == "Children and adults") %>%
+    dplyr::filter(pico == "non cardiologic") %>% 
+    droplevels() %>% 
+    dplyr::arrange(desc(xi))
+```
+
+```{r}
+dat_children_non_cardio_delayed_print <- dat_children_non_cardio_delayed %>% 
+ mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  dplyr::select(
+    author_year,
+    country_in_which_the_study_conducted,
+    name_mdc,
+    multicenter,
+    study_design_grouped,
+    study_period,
+    age_mean_sd,
+    total_number_of_participants,
+    number_of_examinations,
+    male_female,
+    number_of_delayed_adverse_events,
+    confounding_factors
+  ) %>% 
+  arrange(author_year) %>% 
+rename(
+    "Author Year"           = author_year,
+    "Country"              = country_in_which_the_study_conducted,
+    "Contrast Agent"        = name_mdc,
+    "Multicenter"          = multicenter,
+    "Study Design"          = study_design_grouped,
+    "Study Period"          = study_period,
+    "Age/Mean"              = age_mean_sd,
+    "Participants Total"    = total_number_of_participants,
+    "Examinations Total"    = number_of_examinations,
+    "Male Female"           = male_female,
+    "Delayed Adverse Events"  = number_of_delayed_adverse_events,
+    "Confounders (Present)Yes/No"   = confounding_factors
+  )
+
+# openxlsx::write.xlsx(dat_children_non_cardio_delayed_print, file = here::here("data/pico2_delayed_children_noncardio.xlsx"), overwrite = TRUE)
+
+```
+
+```{r}
+acute_severe_ae <- dat_children_non_cardio_delayed %>% 
+  clean_names() %>% 
+  filter(number_of_delayed_adverse_events>0)
+```
+
+```{r}
+tot <- dat_children_non_cardio_delayed %>% 
+  summarise(
+    n_studies              = n(),
+    participants_total     = sum(coalesce(total_number_of_participants), na.rm = TRUE),
+    severe_events_total    = sum(number_of_delayed_adverse_events, na.rm = TRUE),
+    examinations_total     = sum(number_of_examinations, na.rm = TRUE),
+    risk_per_participant   = severe_events_total / participants_total,
+    risk_per_examination   = severe_events_total / examinations_total
+  )
+
+tot
+```
+
+```{r}
+n_studi <- nrow(dat_children_non_cardio_delayed)
+
+n_eventi <- sum(dat_children_non_cardio_delayed$xi > 0)
+
+prob_evento <- (n_eventi + 0.5) / (n_studi + 1) 
+
+print(prob_evento)
+```
+
+
+```{r}
+alpha_prior <- 0.1
+beta_prior <- 1
+
+p_hat <- (0 + alpha_prior) / (sum(dat_children_non_cardio_delayed$ni) + alpha_prior + beta_prior)
+
+p_lower <- qbeta(0.025, alpha_prior, sum(dat_children_non_cardio_delayed$ni) + beta_prior)
+p_upper <- qbeta(0.975, alpha_prior, sum(dat_children_non_cardio_delayed$ni) + beta_prior)
+
+print(paste0("Proporzione stimata: ", round(p_hat, 6)))
+print(paste0("Intervallo di credibilità 95%: [", round(p_lower, 6), " - ", round(p_upper, 6), "]"))
+
+eventi_per_1000 <- p_hat * 1000
+```
+
+
+#PICO 4
+## PICO 4 Question 7: What is the risk profile of microbubble contrast agent administration in pregnant women compared to the general adult population?
+
+
+```{r}
+db_pregnancy <- db %>% 
+  dplyr::filter(pico == "Pregnancy") %>%
+   mutate(
+    study_period = ifelse(
+      is.na(start_date) | is.na(end_date),
+      "", 
+      paste0(as.character(start_date), "-", as.character(end_date))
+    ),
+    male_female = ifelse(
+      is.na(male) | is.na(female),
+      "", 
+      paste0(male, "/", female)
+    )
+  ) %>% 
+  remove_empty() %>% 
+dplyr::select(author_year, name_mdc,
+              country_in_which_the_study_conducted ,
+              total_number_of_participants,
+              adults_n, age_mean, concomitant_cardiovascular_disease,
+              route_of_administration,
+  number_of_examinations:number_of_delayed_adverse_events) %>% 
+  rename_with(~ str_replace_all(.x, "_", " "))
+
+openxlsx::write.xlsx(db_pregnancy, file = here::here("data/pico_3_pregnancy.xlsx"), overwrite = TRUE)
+
+```
+
+
